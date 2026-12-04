@@ -275,6 +275,7 @@ This project was built and tested on a bare-metal homelab, but the pattern works
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TARGET_NAMESPACE` | `default` | Fallback namespace when `X-Namespace` header is not set |
+| `DATA_DIR` | `/data` | Directory for the shared wake state (`wake-history.json` + `.lock`). Must be writable by all workers/replicas |
 
 ### Helm Values
 
@@ -299,7 +300,7 @@ Minimal permissions — can only read and patch deployments:
 
 - **Deployment name = Service name** — the waker maps `X-Service-Name` → deployment name
 - **Grace period** — the `downscaler/last-wakeup` annotation prevents kube-downscaler from immediately re-sleeping a just-woken service
-- **Cooldown** — a 30-second in-memory cooldown prevents duplicate K8s API calls from concurrent browser requests
+- **Cooldown** — a 30-second cooldown prevents duplicate K8s API calls from concurrent browser requests. It is persisted in `DATA_DIR` and shared across gunicorn workers and replicas (file-locked read-modify-write, atomic replace), so a single wake results in a single patch even under concurrency and across restarts
 
 ## The "Waking Up" Page
 
@@ -317,11 +318,19 @@ No browser extensions, no client-side dependencies. Works in any browser.
 kube-snorlax/
 ├── Dockerfile                          # Python 3.12-slim, gunicorn, non-root
 ├── requirements.txt                    # flask, gunicorn, kubernetes
+├── pytest.ini                          # local test configuration
 ├── app/
 │   ├── main.py                         # Flask routes — handles NGINX 503 forwards
+│   ├── state.py                        # Shared, file-locked wake state + history/ETA
 │   ├── waker.py                        # K8s API client — patches deployments
 │   └── templates/
 │       └── waking.html                 # Loading page with auto-refresh
+├── tests/
+│   ├── conftest.py                     # temporary DATA_DIR + fake Kubernetes client
+│   ├── test_state.py                   # cooldown/claim, history, corrupt-file fallback
+│   ├── test_concurrency.py             # concurrent wakes/completions, restart behaviour
+│   ├── test_process_concurrency.py     # real multi-process lock test
+│   └── test_api.py                     # routes and /api/wake-status payload
 └── helm/
     └── kube-snorlax/
         ├── Chart.yaml
@@ -330,11 +339,22 @@ kube-snorlax/
             └── app.yaml                # Deployment, Service, RBAC
 ```
 
+## Testing
+
+The suite runs locally without a cluster: the Kubernetes client is replaced by
+an in-memory fake and each test gets its own temporary `DATA_DIR`.
+
+```bash
+pip install -r requirements.txt pytest
+pytest
+```
+
 ## Limitations
 
 - **Not transparent proxying** — the first request sees a "waking up" page (~15-60s) instead of being held open. This is a deliberate trade-off for simplicity and reliability over complexity (Knative/Osiris approach)
 - **HTTP-only wake** — services accessed via direct LoadBalancer IPs (bypassing ingress) won't trigger the waker. Keep those always-on
 - **Cold start time** depends on your app's image size and startup time
+- **Shared state volume** — the cooldown/in-flight wake state lives in `DATA_DIR`. Multiple waker replicas must share the same volume (the default `ReadWriteOnce` PVC works for co-located replicas; multi-node replicas need a `ReadWriteMany` storage class such as NFS/CephFS)
 
 ## Why Not Just Use...
 

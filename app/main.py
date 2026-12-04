@@ -3,7 +3,7 @@ import os
 
 from flask import Flask, jsonify, render_template, request
 
-from app.state import get_eta
+from app.state import get_status_snapshot
 from app.waker import check_deployment_status, wake_deployment
 
 logging.basicConfig(
@@ -59,7 +59,7 @@ def handle_wake(path):
 
     result = wake_deployment(deployment_name, namespace)
 
-    eta_seconds = get_eta(namespace, deployment_name)
+    _, eta_seconds = get_status_snapshot(namespace, deployment_name)
 
     return render_template(
         "waking.html",
