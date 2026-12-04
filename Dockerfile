@@ -187,9 +187,10 @@ COPY --from=frontend-builder /build/public /app/frontend/public
 # Copy supervisor config
 COPY deployments/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
-# Copy entrypoint script
+# Copy entrypoint script and its dependency-probe helper
 COPY deployments/docker-entrypoint.sh /docker-entrypoint.sh
-RUN chmod +x /docker-entrypoint.sh
+COPY deployments/dependency-probe.sh /dependency-probe.sh
+RUN chmod +x /docker-entrypoint.sh /dependency-probe.sh
 
 # Environment defaults
 ENV NODE_ENV=production

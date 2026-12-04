@@ -15,32 +15,34 @@ export ENV="${ENV:-production}"
 export JWT_SECRET="${JWT_SECRET:?JWT_SECRET is required}"
 export DATA_DIR="${DATA_DIR:-/data}"
 
-# Database
+# Database (embedded defaults; used when no external DATABASE_URL is configured)
 export POSTGRES_USER="${POSTGRES_USER:-infrapilot}"
 export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-infrapilot}"
 export POSTGRES_DB="${POSTGRES_DB:-infrapilot}"
 
-# Check if using external or embedded database
-if [ -n "$DATABASE_URL" ]; then
-    echo "[*] Using external database"
-    export EMBEDDED_DB=false
-else
-    echo "[*] Using embedded PostgreSQL"
-    export EMBEDDED_DB=true
-    export DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:5432/${POSTGRES_DB}?sslmode=disable"
-fi
-
-# Redis
+# Redis (embedded default password)
 export REDIS_PASSWORD="${REDIS_PASSWORD:-infrapilot}"
 
-if [ -n "$REDIS_URL" ] && [ "$REDIS_URL" != "redis://:${REDIS_PASSWORD}@localhost:6379" ]; then
-    echo "[*] Using external Redis"
-    export EMBEDDED_REDIS=false
-else
-    echo "[*] Using embedded Redis"
-    export EMBEDDED_REDIS=true
-    export REDIS_URL="redis://:${REDIS_PASSWORD}@localhost:6379"
-fi
+# -------------------------------------------------------------
+# External Dependency Probing
+# -------------------------------------------------------------
+# DATABASE_URL / REDIS_URL are probed with a timeout before deciding
+# external vs. embedded — a non-empty variable alone is not proof that
+# the service is reachable. An explicitly configured but unreachable
+# external dependency aborts startup here with a clear error (exit 1)
+# instead of silently falling back to the embedded services and
+# crash-looping under supervisord. Tunables (with defaults):
+#   PROBE_TIMEOUT=5 PROBE_RETRIES=3 PROBE_RETRY_DELAY=2
+# Force a mode explicitly with EMBEDDED_DB=true|false / EMBEDDED_REDIS=true|false.
+export PROBE_TIMEOUT="${PROBE_TIMEOUT:-5}"
+export PROBE_RETRIES="${PROBE_RETRIES:-3}"
+export PROBE_RETRY_DELAY="${PROBE_RETRY_DELAY:-2}"
+
+_PROBE_SCRIPT="$(CDPATH= cd "$(dirname "$0")" && pwd)/dependency-probe.sh"
+[ -f "$_PROBE_SCRIPT" ] || _PROBE_SCRIPT="/dependency-probe.sh"
+# shellcheck source=deployments/dependency-probe.sh
+. "$_PROBE_SCRIPT"
+unset _PROBE_SCRIPT
 
 # Frontend
 export ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:80}"
@@ -102,6 +104,18 @@ if [ "$EMBEDDED_DB" = "true" ]; then
     chown postgres:postgres /run/postgresql
 
     if [ ! -f "$DATA_DIR/postgres/PG_VERSION" ]; then
+        # A non-empty directory without PG_VERSION is the residue of a
+        # previous failed initdb. initdb would refuse to run there anyway,
+        # and handing supervisord a half-initialized cluster is a confusing
+        # crash-loop — fail with a clear, actionable message instead.
+        if [ -n "$(ls -A "$DATA_DIR/postgres" 2>/dev/null)" ]; then
+            echo "[FATAL] $DATA_DIR/postgres exists and is not empty, but contains no" >&2
+            echo "        PG_VERSION file — a half-initialized cluster left behind by a" >&2
+            echo "        previous failed run. Remove the directory (or restore a backup)" >&2
+            echo "        and restart. Not touching it automatically to avoid data loss." >&2
+            exit 1
+        fi
+
         echo "[*] Initializing PostgreSQL database..."
 
         # Initialize database cluster. This script has no `set -e` (POSIX /bin/sh,
@@ -129,12 +143,27 @@ if [ "$EMBEDDED_DB" = "true" ]; then
             echo "shared_preload_libraries = 'timescaledb'" >> "$DATA_DIR/postgres/postgresql.conf"
         fi
 
-        # Start PostgreSQL temporarily
+        # Start PostgreSQL temporarily. Make sure the temporary postmaster
+        # is always stopped again — even if setup fails midway or the
+        # container is signalled — so no stray process is left running
+        # against the data directory when this script exits.
+        TEMP_PG_STARTED=""
+        cleanup_temp_pg() {
+            if [ -n "$TEMP_PG_STARTED" ]; then
+                echo "[*] Stopping temporary PostgreSQL..."
+                su-exec postgres pg_ctl -D "$DATA_DIR/postgres" stop -w -t 30 >/dev/null 2>&1 || true
+                TEMP_PG_STARTED=""
+            fi
+        }
+        trap cleanup_temp_pg EXIT
+        trap 'cleanup_temp_pg; exit 1' HUP INT TERM
+
         echo "[*] Starting PostgreSQL for initial setup..."
         if ! su-exec postgres pg_ctl -D "$DATA_DIR/postgres" -o "-k /run/postgresql" start -w -t 60; then
             echo "[FATAL] PostgreSQL failed to start for initial setup — see the error above." >&2
             exit 1
         fi
+        TEMP_PG_STARTED=1
 
         # Create user and database
         echo "[*] Creating database and user..."
@@ -148,6 +177,8 @@ if [ "$EMBEDDED_DB" = "true" ]; then
 
         # Stop PostgreSQL (supervisor will start it)
         su-exec postgres pg_ctl -D "$DATA_DIR/postgres" stop -w -t 60
+        TEMP_PG_STARTED=""
+        trap - EXIT HUP INT TERM
 
         echo "[*] PostgreSQL initialized successfully"
     else
@@ -327,6 +358,8 @@ echo "================================================"
 echo "  Environment:     $ENV"
 echo "  Embedded DB:     $EMBEDDED_DB"
 echo "  Embedded Redis:  $EMBEDDED_REDIS"
+echo "  Database:        $DB_PROBE_SUMMARY"
+echo "  Redis:           $REDIS_PROBE_SUMMARY"
 echo "  Data Directory:  $DATA_DIR"
 echo "  Let's Encrypt:   ${LETSENCRYPT_EMAIL:-disabled}"
 echo "  Basic Auth:      ${BASIC_AUTH_ENABLED:-false}"

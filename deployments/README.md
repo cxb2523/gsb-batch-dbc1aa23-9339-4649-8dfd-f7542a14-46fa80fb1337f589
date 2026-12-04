@@ -180,6 +180,37 @@ REDIS_URL=redis://:password@external-host:6379
 
 Then remove postgres and redis services from docker-compose.prod.yml.
 
+**Connectivity is probed at startup.** The all-in-one entrypoint
+(`deployments/dependency-probe.sh`, sourced by `docker-entrypoint.sh`)
+connects to `DATABASE_URL` / `REDIS_URL` with a timeout before deciding
+external vs. embedded:
+
+- Probe succeeds → the service is marked external and embedded
+  initialization is skipped.
+- Probe fails while an external address is explicitly configured → the
+  container prints a `[FATAL]` error and exits non-zero. It never
+  silently falls back to the embedded database (which would split your
+  data across two clusters).
+- No address configured → the embedded PostgreSQL/Redis are initialized
+  as before.
+
+Tunables (all optional, with defaults):
+
+```bash
+PROBE_TIMEOUT=5        # seconds per probe attempt
+PROBE_RETRIES=3        # attempts before giving up
+PROBE_RETRY_DELAY=2    # seconds between attempts
+EMBEDDED_DB=true|false     # force a mode, skip auto-detection
+EMBEDDED_REDIS=true|false  # force a mode, skip auto-detection
+```
+
+Note: a `REDIS_URL` pointing at `localhost`/`127.0.0.1` is treated as the
+embedded Redis (which listens on localhost); set `EMBEDDED_REDIS=false`
+to force it to be probed as external. The probe decision (external /
+embedded, probe latency or failure reason) is printed in the startup
+configuration summary. Run `bash scripts/test-dependency-probe.sh` to
+verify the decision logic locally.
+
 ### High Availability Setup
 
 For HA deployments:
