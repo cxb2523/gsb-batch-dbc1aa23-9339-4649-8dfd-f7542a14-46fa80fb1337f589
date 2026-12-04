@@ -143,10 +143,18 @@ The choice is available both in the panel and via `CLEAN_SCOPE`.
 | `GET` | `/` | HTML panel |
 | `GET` | `/api/images?scope=dangling\|all` | list of unused images |
 | `POST` | `/api/images/delete` | `{"ids": [...], "force": false}` |
-| `POST` | `/api/clean/run` | run cleanup now using current settings |
+| `POST` | `/api/clean/run` | run cleanup now using current settings; optional body `{"wait": true, "dry_run": false}` |
 | `GET` / `PUT` | `/api/settings` | read / write auto-cleanup settings |
-| `GET` | `/api/status` | status, next run, reclaimable space |
+| `GET` | `/api/status` | status, next run, reclaimable space; `running`/`last_run` describe the current/last cleanup |
 | `GET` | `/healthz` | health check |
+
+Cleanup is serialized: at most one run executes at a time, whether started from the
+panel, `POST /api/clean/run`, or the schedule. A request that arrives while a run is in
+progress does not start a second one and does not queue behind it — a waiting manual
+call returns that run's summary, and `{"wait": false}` returns HTTP 409 with
+`"status": "already_running"`. Saving settings during a run never interrupts it: the
+running cleanup finishes with the configuration snapshot taken at its start, and the
+new schedule is applied after it completes.
 
 ## Security
 

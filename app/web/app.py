@@ -18,9 +18,9 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from .. import __version__
-from ..cleaner import run_cleanup
 from ..config import RuntimeConfig, save_runtime_config, validate_runtime
 from ..docker_client import DockerClient, DockerUnavailableError
+from ..runner import CleanupRunner
 from ..scheduler import CleanupScheduler
 
 logger = logging.getLogger("docker_cleaner.web")
@@ -28,10 +28,21 @@ logger = logging.getLogger("docker_cleaner.web")
 BASE_DIR = os.path.dirname(__file__)
 TEMPLATES = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
+# Odpowiedź ``POST /api/clean/run``, gdy w tej chwili trwa już inna czyszczenie.
+CLEAN_ALREADY_RUNNING = "Czyszczenie już trwa"
+
 
 class DeleteRequest(BaseModel):
     ids: List[str] = Field(default_factory=list)
     force: bool = False
+
+
+class CleanRunRequest(BaseModel):
+    # ``wait`` domyślnie ``True`` — zgodność wstecz z dotychczasowym API:
+    # wywołanie zwraca podsumowanie przebiegu. ``false`` zwraca natychmiast,
+    # a ``dry_run`` też czeka: to podgląd, nie operacja destrukcyjna.
+    wait: bool = True
+    dry_run: bool = False
 
 
 class SettingsUpdate(BaseModel):
@@ -90,10 +101,17 @@ def create_app(settings, runtime: RuntimeConfig, docker_client=None) -> FastAPI:
     client = docker_client if docker_client is not None else DockerClient()
     auth = _make_auth_dependency(settings)
 
-    # ``runtime`` to wspólny, mutowalny obiekt — zadanie zamyka się po nim,
-    # więc aktualizacje z panelu są widoczne dla harmonogramu bez re-bindowania.
+    # ``runtime`` to wspólny, mutowalny obiekt — ``run`` robi jego snapshot na
+    # moment startu, więc zmiany z panelu nie wpływają na trwający przebieg.
+    runner = CleanupRunner(client, data_dir=settings.data_dir)
+
     def job() -> None:
-        run_cleanup(client, runtime, data_dir=settings.data_dir)
+        outcome = runner.run(runtime, trigger="schedule", wait=False)
+        if outcome.get("status") == "already_running":
+            logger.info(
+                "Pominięto zaplanowane czyszczenie — trwa już przebieg %s.",
+                outcome.get("run_id"),
+            )
 
     scheduler = CleanupScheduler(job, timezone=settings.tz)
 
@@ -105,13 +123,19 @@ def create_app(settings, runtime: RuntimeConfig, docker_client=None) -> FastAPI:
                 "na obrazach będą zgłaszać błąd. Sprawdź montaż /var/run/docker.sock."
             )
         scheduler.start(runtime)
-        yield
-        scheduler.shutdown()
+        try:
+            yield
+        finally:
+            # Najpierw zatrzymujemy harmonogram, żeby nie startował nowych
+            # przebiegów, potem anulujemy i domykamy ewentualny trwający.
+            scheduler.shutdown()
+            runner.shutdown()
 
     app = FastAPI(title="Docker Cleaner", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.runtime = runtime
     app.state.scheduler = scheduler
+    app.state.runner = runner
     app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
     @app.exception_handler(DockerUnavailableError)
@@ -145,8 +169,25 @@ def create_app(settings, runtime: RuntimeConfig, docker_client=None) -> FastAPI:
         return {"removed": removed, "errors": errors}
 
     @app.post("/api/clean/run")
-    def api_clean_run(_user=Depends(auth)):
-        return run_cleanup(client, runtime, data_dir=settings.data_dir)
+    def api_clean_run(req: Optional[CleanRunRequest] = None, _user=Depends(auth)):
+        """Ręczne czyszczenie — zawsze przez ``CleanupRunner`` (jedna mutex).
+
+        Dosyłanie ``wait=false`` zwraca natychmiast ``status=started``; gdy
+        trwa już inny przebieg, ciało ma ``status=already_running`` (HTTP 409),
+        więc klient wie, że nie uruchomił drugiego usuwania. Bez ciała żądanie
+        zachowuje się jak dotąd: czeka i zwraca podsumowanie przebiegu.
+        """
+        request = req or CleanRunRequest(dry_run=False)
+        outcome = runner.run(
+            runtime,
+            trigger="manual",
+            wait=request.wait,
+            dry_run=request.dry_run,
+        )
+        if outcome.get("status") == "already_running":
+            outcome["detail"] = CLEAN_ALREADY_RUNNING
+            return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=outcome)
+        return outcome
 
     @app.get("/api/settings")
     def api_get_settings(_user=Depends(auth)):
@@ -160,11 +201,22 @@ def create_app(settings, runtime: RuntimeConfig, docker_client=None) -> FastAPI:
         for key, value in update.model_dump().items():
             setattr(runtime, key, value)
         save_runtime_config(settings, runtime)
-        scheduler.apply(runtime)
+
+        # Re-planowanie harmonogramu nie może przerywać trwającego czyszczenia:
+        # nowe ustawienia zaczną obowiązywać od następnego wyzwolenia, a bieżący
+        # przebieg kończy się na snapshocie konfiguracji z momentu startu.
+        deferred = runner.defer(lambda: scheduler.apply(runtime))
+        if deferred:
+            # Harmonogram jeszcze działa na starym planie; pokazujemy termin,
+            # w którym wejdzie w życie już nowa konfiguracja.
+            next_run = scheduler.preview_next_run(runtime)
+        else:
+            next_run = scheduler.next_run()
         return {
             "saved": True,
             "settings": runtime.model_dump(),
-            "next_run": _next_run_iso(scheduler),
+            "next_run": next_run.isoformat() if next_run else None,
+            "schedule_update_pending": deferred,
         }
 
     @app.get("/api/status")
@@ -178,6 +230,8 @@ def create_app(settings, runtime: RuntimeConfig, docker_client=None) -> FastAPI:
             "scope": runtime.clean_scope,
             "next_run": _next_run_iso(scheduler),
             "disk": _summarize_df(df),
+            # ``running``/``last_run`` to nowe pola; reszta odpowiedzi bez zmian.
+            **runner.status(),
         }
 
     @app.get("/healthz")

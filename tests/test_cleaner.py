@@ -107,3 +107,51 @@ def test_run_cleanup_writes_log_line(tmp_path):
     log_file = tmp_path / "cleanup.log"
     assert log_file.exists()
     assert log_file.read_text(encoding="utf-8").count("\n") == 1
+
+
+# --- anulowanie (kooperatywne) ----------------------------------------------
+
+def test_run_cleanup_cancel_before_start_removes_nothing_but_logs(tmp_path):
+    import threading
+
+    cancel = threading.Event()
+    cancel.set()
+    client = FakeDockerClient(images=[make_image("img1", age_seconds=10_000)])
+    summary = run_cleanup(client, _config(), data_dir=str(tmp_path), cancel_event=cancel)
+
+    assert client.removed == []
+    assert summary["cancelled"] is True
+    assert summary["removed_count"] == 0
+    log_file = tmp_path / "cleanup.log"
+    assert log_file.read_text(encoding="utf-8").splitlines()  # kompletna linia
+
+
+def test_run_cleanup_cancel_mid_run_keeps_complete_log_line(tmp_path):
+    """Przerwany przebieg nadal zapisuje jedną, kompletną linię logu."""
+    import json
+    import threading
+
+    cancel = threading.Event()
+    client = FakeDockerClient(images=[
+        make_image("img1", size=2000, age_seconds=10_000),
+        make_image("img2", size=3000, age_seconds=10_000),
+    ])
+
+    original_remove = client.remove_image
+
+    def remove_then_cancel(image_id, force=False):
+        original_remove(image_id, force=force)
+        cancel.set()  # anulowanie po pierwszym obrazie
+
+    client.remove_image = remove_then_cancel
+    summary = run_cleanup(client, _config(clean_build_cache=True),
+                          data_dir=str(tmp_path), cancel_event=cancel)
+
+    assert summary["cancelled"] is True
+    assert summary["removed_count"] == 1
+    assert client.build_cache_pruned is False  # nie zaczynamy prune po anulowaniu
+    lines = (tmp_path / "cleanup.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert entry["cancelled"] is True
+    assert entry["removed_count"] == 1

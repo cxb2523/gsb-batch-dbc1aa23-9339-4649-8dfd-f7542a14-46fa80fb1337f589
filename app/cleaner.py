@@ -32,21 +32,44 @@ def select_images_to_remove(images: List[dict], min_age_seconds: int) -> List[di
     return selected
 
 
-def run_cleanup(docker_client, config, data_dir: Optional[str] = None, dry_run: bool = False) -> dict:
+def run_cleanup(
+    docker_client,
+    config,
+    data_dir: Optional[str] = None,
+    dry_run: bool = False,
+    cancel_event=None,
+) -> dict:
     """Wykonuje pełny cykl czyszczenia i zwraca podsumowanie.
 
     Kroki: lista kandydatów wg scope → filtr wieku → usunięcie (lub policzenie
     przy dry-run) → opcjonalny prune build cache → wpis do logu.
+
+    ``cancel_event`` (``threading.Event``, opcjonalny) jest sprawdzany przed
+    każdym obrazem. Po zgłoszeniu anulowania pętla zostaje przerwana, a
+    podsumowanie — mimo częściowego przebiegu — trafia do logu jako kompletna
+    linia z ``"cancelled": true``. Dzięki temu zamknięcie aplikacji nie zostawia
+    wpół wykonanego czyszczenia bez śladu.
     """
+    cancelled = bool(cancel_event is not None and cancel_event.is_set())
     min_age_seconds = parse_duration(config.min_age)
-    images = docker_client.list_unused_images(config.clean_scope)
-    candidates = select_images_to_remove(images, min_age_seconds)
+    if cancelled:
+        images = []
+    else:
+        images = docker_client.list_unused_images(config.clean_scope)
+        if cancel_event is not None and cancel_event.is_set():
+            # Anulowanie przyszło w trakcie listowania — nie zaczynamy usuwać.
+            cancelled = True
+            images = []
+    candidates = [] if cancelled else select_images_to_remove(images, min_age_seconds)
 
     removed: List[dict] = []
     errors: List[dict] = []
     reclaimed = 0
 
     for img in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
         size = int(img.get("size", 0) or 0)
         if dry_run:
             removed.append(img)
@@ -61,7 +84,7 @@ def run_cleanup(docker_client, config, data_dir: Optional[str] = None, dry_run: 
             logger.warning("Nie udało się usunąć %s: %s", img.get("short_id", img["id"]), exc)
 
     cache_reclaimed = 0
-    if config.clean_build_cache and not dry_run:
+    if config.clean_build_cache and not dry_run and not cancelled:
         try:
             result = docker_client.prune_build_cache()
             cache_reclaimed = int(result.get("SpaceReclaimed", 0) or 0)
@@ -72,6 +95,7 @@ def run_cleanup(docker_client, config, data_dir: Optional[str] = None, dry_run: 
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "scope": config.clean_scope,
         "dry_run": dry_run,
+        "cancelled": cancelled,
         "removed_count": len(removed),
         "removed": [
             {"id": img["id"], "tags": img.get("tags", []), "size": int(img.get("size", 0) or 0)}

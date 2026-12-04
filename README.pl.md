@@ -143,10 +143,18 @@ Wybór jest dostępny zarówno w panelu, jak i przez `CLEAN_SCOPE`.
 | `GET` | `/` | panel HTML |
 | `GET` | `/api/images?scope=dangling\|all` | lista nieużywanych obrazów |
 | `POST` | `/api/images/delete` | `{"ids": [...], "force": false}` |
-| `POST` | `/api/clean/run` | uruchom czyszczenie teraz wg ustawień |
+| `POST` | `/api/clean/run` | uruchom czyszczenie teraz wg ustawień; opcjonalne ciało `{"wait": true, "dry_run": false}` |
 | `GET` / `PUT` | `/api/settings` | odczyt / zapis ustawień auto-czyszczenia |
-| `GET` | `/api/status` | stan, następne uruchomienie, miejsce do odzyskania |
+| `GET` | `/api/status` | stan, następne uruchomienie, miejsce do odzyskania; `running`/`last_run` opisują bieżące/ostatnie czyszczenie |
 | `GET` | `/healthz` | health check |
+
+Czyszczenie jest serializowane: naraz wykonuje się tylko jedno przebieg, niezależnie od
+źródła (panel, `POST /api/clean/run`, harmonogram). Żądanie, które trafi w trakcie
+przebiegu, nie startuje drugiego i nie czeka w kolejce — czekające wywołanie ręczne
+dostaje podsumowanie trwającego przebiegu, a `{"wait": false}` zwraca HTTP 409 z
+`"status": "already_running"`. Zapis ustawień w trakcie czyszczenia nigdy go nie
+przerywa: trwający przebieg kończy się na snapshocie konfiguracji z momentu startu,
+a nowy harmonogram jest stosowany po jego zakończeniu.
 
 ## Bezpieczeństwo
 

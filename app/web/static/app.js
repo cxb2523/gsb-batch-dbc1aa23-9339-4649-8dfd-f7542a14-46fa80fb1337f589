@@ -49,6 +49,7 @@ const I18N = {
     status_reclaimable: "Reclaimable: {size}",
     status_next: "Next cleanup: {time}",
     status_auto_off: "Auto-cleanup: disabled",
+    status_running: "Cleanup in progress…",
     err_status: "Error {status}",
   },
   pl: {
@@ -90,6 +91,7 @@ const I18N = {
     status_reclaimable: "Do odzyskania: {size}",
     status_next: "Następne czyszczenie: {time}",
     status_auto_off: "Auto-czyszczenie: wyłączone",
+    status_running: "Czyszczenie w toku…",
     err_status: "Błąd {status}",
   },
 };
@@ -316,6 +318,9 @@ async function loadStatus() {
   try {
     const s = await api("GET", "/api/status");
     const parts = [];
+    if (s.running) {
+      parts.push(`<strong>${escapeHtml(t("status_running"))}</strong>`);
+    }
     if (s.disk && s.disk.images_reclaimable_bytes != null) {
       parts.push(t("status_reclaimable", { size: `<strong>${formatBytes(s.disk.images_reclaimable_bytes)}</strong>` }));
     }

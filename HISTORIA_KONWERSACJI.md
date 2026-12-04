@@ -298,3 +298,75 @@ podsumowania zapytaj się czy scalić”.
   failowało z oczekiwanych powodów (dzień przesunięty o jeden, `7` odrzucane, 500 w panelu).
   Po poprawce 72/72 z `-W error::DeprecationWarning`, także w świeżym venv bez croniter.
   `pip-audit`: brak znanych podatności.
+
+## Sesja 2026-12-05: serializacja i anulowanie czyszczenia
+
+**Prośba:** naprawić nakładające się czyszczenia. Panel i harmonogram mogły
+uruchomić dwa przebiegi naraz, więc ta sama partia obrazów była usuwana
+dwukrotnie (błędy w logu parami), a zapis ustawień w trakcie czyszczenia
+przerywał harmonogram i zostawiał przebieg w połowie bez wpisu do `cleanup.log`.
+Cel: czyszczenie ma być szeregowane, anulowalne i widoczne w `/api/status`.
+
+### Co było przyczyną
+
+- `POST /api/clean/run` i zadanie harmonogramu wywoływały `run_cleanup()`
+  bezpośrednio — bez żadnej mutex. Ręczne kliknięcie w trakcie planowanego
+  przebiegu dawało dwa równoległe listy kandydatów i podwójne `remove_image`.
+- Zapis ustawień wywoływał `scheduler.apply()`, które robi
+  `add_job(replace_existing=True)` — APScheduler mógł nadpisać/odwołać zadanie
+  w trakcie wykonywania, a przebieg nie miał snapshotu konfiguracji.
+- Brak ścieżki zamykającej: `lifespan` tylko `scheduler.shutdown(wait=False)`,
+  więc ewentualny wątek czyszczenia zostawał w tle, a `run_cleanup` mógł nie
+  dopisać logu.
+
+### Zmiany
+
+- **`app/runner.py` (nowy):** `CleanupRunner` to jedyna ścieżka wejścia dla
+  panelu, `POST /api/clean/run`, harmonogramu i trybu konsolowego.
+  - `run(wait=True)` blokuje do końca i zwraca podsumowanie przebiegu;
+    gdy inny już trwał — zwraca **jego** wynik z `reused_existing=True`
+    (bez drugiego usuwania). `run(wait=False)` (harmonogram) albo startuje
+    przebieg, albo zgłasza `status="already_running"` — bez kolejki.
+  - Na starcie robi `copy.deepcopy(config)`, więc trwający przebieg kończy się
+    na konfiguracji z momentu startu.
+  - `defer(callback)` wykonuje callback od razu lub po zakończeniu przebiegu
+    (używane przez zapis ustawień do odroczenia `scheduler.apply`).
+  - `shutdown(timeout)` prosi przebieg o anulowanie i czeka na wątek
+    (wątek daemon, więc proces nie utknie, nawet gdy operacja Dockera wisi).
+- **`app/cleaner.py`:** `run_cleanup(..., cancel_event=None)` sprawdza event
+  przed listowaniem i przed każdym obrazem. Po anulowaniu przerywa pętlę, nie
+  uruchamia prune build cache i — mimo częściowego przebiegu — zapisuje
+  **kompletną** linię logu z `"cancelled": true`.
+- **`app/web/app.py`:**
+  - `/api/clean/run` przyjmuje opcjonalne `{"wait": true, "dry_run": false}`
+    (brak ciała = dotychczasowe zachowanie: czeka i zwraca podsumowanie).
+    Gdy trwa inny przebieg i `wait=false` → HTTP 409, `status=already_running`.
+    Odpowiedź zachowuje wszystkie dotychczasowe pola i dodaje m.in.
+    `run_id`, `trigger`, `status`, `started_at`, `finished_at`, `cancelled`.
+  - `PUT /api/settings` zapisuje plik i odracza `scheduler.apply` przez
+    `runner.defer()`; odpowiedź ma `schedule_update_pending`. Gdy odroczono,
+    `next_run` liczy `preview_next_run()` dla nowej konfiguracji.
+  - `/api/status` dokłada `running`, `run_id`, `trigger`, `started_at`,
+    `cancel_requested`, `last_run` (istniejące pola bez zmian).
+  - `lifespan` zamyka najpierw harmonogram, potem runner (anulowanie + join).
+- **`app/console.py`:** start i harmonogram też przez `CleanupRunner`.
+- **`app/scheduler.py`:** nowe `preview_next_run(config)` (hipotetyczny termin
+  bez zmiany zadań).
+- **`app/web/static/app.js`:** pasek statusu pokazuje „Czyszczenie w toku…”
+  (EN/PL), gdy `running=true`.
+- **Docs:** tabela API w `README.md`/`README.pl.md` opisuje `wait`/`dry_run`/
+  409 i zachowanie przy zapisie ustawień w trakcie czyszczenia.
+
+### Weryfikacja
+
+- `pytest`: **90/90** (było 72). Nowe testy:
+  `tests/test_runner.py` (mutex, współdzielenie wyniku, snapshot, `defer`,
+  anulowanie, status, błąd), 6 w `tests/test_web.py` (zgodność odpowiedzi,
+  równoległe `/api/clean/run` → 409 i brak podwójnego usuwania, wyzwolenie
+  harmonogramu pominięte w trakcie, odroczony zapis ustawień, czysty status,
+  zamknięcie z anulowaniem) i 2 w `tests/test_cleaner.py` (anulowanie przed
+  startem i w trakcie — kompletna linia logu).
+- Testy równoległe uruchomione 5× pod rząd — stabilne.
+- `node --check` (składnia) dla `app/web/static/app.js`.
+- Ograniczenie: w środowisku sesji nie ma lokalnego demona Dockera, więc nie
+  przeprowadzono testu z prawdziwym `remove_image`; wszystko na atrapie.

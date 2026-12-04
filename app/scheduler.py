@@ -65,6 +65,18 @@ class CleanupScheduler:
         job = self._scheduler.get_job(JOB_ID)
         return job.next_run_time if job else None
 
+    def preview_next_run(self, config) -> Optional[datetime]:
+        """Następne uruchomienie **hipotetycznie** dla ``config``, bez zmiany zadań.
+
+        Używane przy zapisie ustawień w trakcie czyszczenia: odpowiedź panelu
+        może pokazać, kiedy nowa konfiguracja zadziała, zanim faktycznie
+        zostanie zastosowana (a bieżący harmonogram jeszcze działa).
+        """
+        if not getattr(config, "auto_clean", False):
+            return None
+        now = datetime.now(self._tz)
+        return self._build_trigger(config).get_next_fire_time(None, now)
+
     def shutdown(self) -> None:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)

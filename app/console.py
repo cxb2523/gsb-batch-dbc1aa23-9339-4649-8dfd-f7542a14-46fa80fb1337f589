@@ -7,8 +7,8 @@ import signal
 import sys
 import threading
 
-from .cleaner import run_cleanup
 from .docker_client import DockerClient, _SOCKET_HINT
+from .runner import CleanupRunner
 from .scheduler import CleanupScheduler
 
 logger = logging.getLogger("docker_cleaner.console")
@@ -33,13 +33,26 @@ def run_console(settings, runtime, docker_client=None) -> None:
         runtime.clean_build_cache,
     )
 
+    # Wspólna ścieżka dla czyszczenia przy starcie i z harmonogramu: ten sam
+    # runner co w panelu, więc nigdy nie działają dwa przebiegi naraz.
+    runner = CleanupRunner(client, data_dir=settings.data_dir)
+
     def job() -> None:
-        run_cleanup(client, runtime, data_dir=settings.data_dir)
+        outcome = runner.run(runtime, trigger="schedule", wait=False)
+        if outcome.get("status") == "already_running":
+            logger.info(
+                "Pominięto zaplanowane czyszczenie — trwa już przebieg %s.",
+                outcome.get("run_id"),
+            )
 
     # Pierwsze czyszczenie od razu po starcie — natychmiastowa informacja zwrotna.
     # RUN_ON_START=false: tylko wg harmonogramu (restart nie usuwa obrazów).
     if getattr(settings, "run_on_start", True):
-        job()
+        outcome = runner.run(runtime, trigger="start", wait=True)
+        logger.info(
+            "Czyszczenie startowe: usunięto %d obrazów.",
+            outcome.get("removed_count", 0),
+        )
     else:
         logger.info("Pominięto czyszczenie przy starcie (RUN_ON_START=false).")
 
@@ -61,4 +74,5 @@ def run_console(settings, runtime, docker_client=None) -> None:
             pass
     finally:
         scheduler.shutdown()
+        runner.shutdown()
         logger.info("Zatrzymano.")

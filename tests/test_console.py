@@ -31,16 +31,28 @@ class _ImmediateEvent:
 
 def _run(monkeypatch, tmp_path, **env):
     calls = []
+
+    class _RecordingRunner:
+        def __init__(self, client, data_dir=None):
+            pass
+
+        def run(self, runtime, trigger="manual", *, wait=True, dry_run=False):
+            calls.append(trigger)
+            return {"removed_count": 0}
+
+        def shutdown(self, timeout=5.0):
+            pass
+
     monkeypatch.setattr(console, "CleanupScheduler", _FakeScheduler)
+    monkeypatch.setattr(console, "CleanupRunner", _RecordingRunner)
     monkeypatch.setattr(console.threading, "Event", _ImmediateEvent)
-    monkeypatch.setattr(console, "run_cleanup", lambda *a, **k: calls.append(1))
     settings = Settings(mode="console", data_dir=str(tmp_path), **env)
     console.run_console(settings, RuntimeConfig.from_settings(settings), docker_client=FakeDockerClient())
     return calls
 
 
 def test_cleanup_runs_on_start_by_default(monkeypatch, tmp_path):
-    assert _run(monkeypatch, tmp_path) == [1]
+    assert _run(monkeypatch, tmp_path) == ["start"]
 
 
 def test_run_on_start_false_skips_initial_cleanup(monkeypatch, tmp_path):
