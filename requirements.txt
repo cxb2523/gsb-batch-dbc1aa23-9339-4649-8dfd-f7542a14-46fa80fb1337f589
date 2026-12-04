@@ -1,0 +1,11 @@
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn==0.55.0
+docker==7.2.0
+APScheduler==3.11.3
+pydantic==2.14.4
+pydantic-settings==2.16.3
+jinja2==3.1.6
+tzdata==2026.6
+# Bez python-multipart: panel przyjmuje tylko JSON (brak parametrów Form/File).
+# Dodaj go z powrotem dopiero przy endpointach z formularzami lub uploadem.
